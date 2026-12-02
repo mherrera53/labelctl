@@ -1,10 +1,6 @@
 name: Renew Certificate
 
 on:
-  # Temporary trigger for this user-requested execution.
-  push:
-    branches: ['master']
-    paths: ['.github/workflows/renew-cert.yml']
   schedule:
     - cron: '0 6 1 * *' # First day of every month at 06:00 UTC
   workflow_dispatch:
