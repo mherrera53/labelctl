@@ -1,51 +1,139 @@
 name: Renew Certificate
 
 on:
+  # Temporary trigger for this user-requested execution.
+  push:
+    branches: ['master']
+    paths: ['.github/workflows/renew-cert.yml']
   schedule:
-    - cron: '0 6 1 * *'  # First day of every month at 6am UTC
-  workflow_dispatch:       # Manual trigger
+    - cron: '0 6 1 * *' # First day of every month at 06:00 UTC
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: labelctl-renew-certificate
+  cancel-in-progress: false
+
 jobs:
   renew:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CERT_DOMAIN: local.labelctl.dev
+      ACME_EMAIL: herrera.monterroso.mario@gmail.com
+      # Update the version and its Linux amd64 archive checksum together.
+      LEGO_VERSION: '5.8.2'
+      LEGO_SHA256: '01ed18fc73c85dba576ebeba4d29e685be975dbacb305831dd353c9f8b6f6907'
+      LEGO_PATH: ${{ runner.temp }}/labelctl-acme
 
-      - name: Check PAT for updating secrets
+    steps:
+      # These two repository Actions secrets must already exist.
+      # GH_PAT: fine-grained PAT for this repository, Secrets: read and write.
+      # CLOUDFLARE_DNS_API_TOKEN: Zone:Read and DNS:Edit for labelctl.dev.
+      - name: Check required credentials
         env:
-          GH_PAT: ${{ secrets.GH_PAT }}
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          CLOUDFLARE_DNS_API_TOKEN: ${{ secrets.CLOUDFLARE_DNS_API_TOKEN }}
         run: |
-          if [ -z "$GH_PAT" ]; then
-            echo "::error::Falta el secreto GH_PAT (fine-grained PAT con permiso Secrets: read/write sobre este repo). GITHUB_TOKEN no puede escribir secretos."
+          set -euo pipefail
+
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::error::GH_PAT no esta disponible. Configuralo como secreto de Actions en ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/settings/secrets/actions. Debe tener permiso Secrets: read and write."
             exit 1
           fi
 
-      - name: Install lego
+          if [[ -z "${CLOUDFLARE_DNS_API_TOKEN:-}" ]]; then
+            echo "::error::Falta CLOUDFLARE_DNS_API_TOKEN. Debe tener Zone:Read y DNS:Edit para labelctl.dev."
+            exit 1
+          fi
+
+          # This checks authentication and Secrets:read. It does not prove
+          # Secrets:write; that permission is required by the publish step.
+          if ! gh api "repos/${GITHUB_REPOSITORY}/actions/secrets/public-key" \
+            --silent; then
+            echo "::error::GH_PAT no puede acceder a los secretos del repositorio. Revisa vigencia, repositorio autorizado y permisos del token."
+            exit 1
+          fi
+
+      - name: Install pinned lego release
         run: |
-          LEGO_VER=$(curl -sL https://api.github.com/repos/go-acme/lego/releases/latest | jq -r .tag_name)
-          curl -sL "https://github.com/go-acme/lego/releases/download/${LEGO_VER}/lego_${LEGO_VER}_linux_amd64.tar.gz" | tar xz lego
-          sudo mv lego /usr/local/bin/
+          set -euo pipefail
+
+          install_dir="$(mktemp -d "${RUNNER_TEMP}/labelctl-lego.XXXXXX")"
+          trap 'rm -rf -- "$install_dir"' EXIT
+
+          archive="${install_dir}/lego_v${LEGO_VERSION}_linux_amd64.tar.gz"
+          download_url="https://github.com/go-acme/lego/releases/download/v${LEGO_VERSION}/lego_v${LEGO_VERSION}_linux_amd64.tar.gz"
+
+          curl --fail --silent --show-error --location \
+            --retry 3 --connect-timeout 20 --max-time 180 \
+            "$download_url" --output "$archive"
+
+          printf '%s  %s\n' "$LEGO_SHA256" "$archive" | sha256sum --check
+          tar --extract --gzip --file "$archive" --directory "$install_dir" lego
+          sudo install -m 0755 "${install_dir}/lego" /usr/local/bin/lego
           lego --version
 
-      - name: Renew certificate
+      - name: Issue certificate
         env:
           CLOUDFLARE_DNS_API_TOKEN: ${{ secrets.CLOUDFLARE_DNS_API_TOKEN }}
         run: |
-          lego --email="herrera.monterroso.mario@gmail.com" \
-            --dns cloudflare \
-            --domains="local.labelctl.dev" \
-            --accept-tos \
-            --path="./.lego" \
-            run
+          set -euo pipefail
+          umask 077
+          mkdir -p "$LEGO_PATH"
 
-      - name: Update GitHub secrets with new cert
+          # lego v5 takes its certificate flags AFTER the run command.
+          # This workflow uses fresh ACME state, as the original workflow did.
+          lego run \
+            --email="$ACME_EMAIL" \
+            --dns=cloudflare \
+            --domains="$CERT_DOMAIN" \
+            --accept-tos \
+            --path="$LEGO_PATH"
+
+      - name: Validate certificate and private key
+        run: |
+          set -euo pipefail
+          cert_file="${LEGO_PATH}/certificates/${CERT_DOMAIN}.crt"
+          key_file="${LEGO_PATH}/certificates/${CERT_DOMAIN}.key"
+
+          test -s "$cert_file"
+          test -s "$key_file"
+          openssl x509 -in "$cert_file" -noout -checkend 86400
+
+          cert_public_key="$(openssl x509 -in "$cert_file" -pubkey -noout \
+            | openssl pkey -pubin -outform DER | sha256sum | cut -d ' ' -f 1)"
+          key_public_key="$(openssl pkey -in "$key_file" -pubout -outform DER \
+            | sha256sum | cut -d ' ' -f 1)"
+
+          if [[ "$cert_public_key" != "$key_public_key" ]]; then
+            echo "::error::El certificado y la clave privada no corresponden. No se actualizaron los secretos."
+            exit 1
+          fi
+
+      - name: Update GitHub secrets with new certificate
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
-          gh secret set LABELCTL_CERT -R "$GITHUB_REPOSITORY" < .lego/certificates/local.labelctl.dev.crt
-          gh secret set LABELCTL_KEY -R "$GITHUB_REPOSITORY" < .lego/certificates/local.labelctl.dev.key
-          rm -rf .lego
-          echo "Secrets updated with renewed certificate"
+          set -euo pipefail
+          cert_file="${LEGO_PATH}/certificates/${CERT_DOMAIN}.crt"
+          key_file="${LEGO_PATH}/certificates/${CERT_DOMAIN}.key"
+
+          gh secret set LABELCTL_CERT --repo "$GITHUB_REPOSITORY" < "$cert_file"
+          if ! gh secret set LABELCTL_KEY --repo "$GITHUB_REPOSITORY" < "$key_file"; then
+            echo "::error::LABELCTL_CERT se actualizo, pero LABELCTL_KEY fallo. El par puede estar desincronizado; corrige el fallo y vuelve a ejecutar el workflow."
+            exit 1
+          fi
+
+          echo "LABELCTL_CERT y LABELCTL_KEY actualizados correctamente."
+
+      - name: Remove temporary certificate files
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          rm -rf -- "${LEGO_PATH:?}"
